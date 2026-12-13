@@ -1,0 +1,832 @@
+<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">
+<Meta name="ExplicitAutoJoints">true</Meta>
+<Item class="Workspace" referent="RBX0">
+<Properties>
+<string name="Name">Workspace</string>
+</Properties>
+</Item>
+<Item class="ReplicatedStorage" referent="RBX1">
+<Properties>
+<string name="Name">ReplicatedStorage</string>
+</Properties>
+</Item>
+<Item class="ServerScriptService" referent="RBX2">
+<Properties>
+<string name="Name">ServerScriptService</string>
+</Properties>
+<Item class="Script" referent="RBX3">
+<Properties>
+<string name="Name">GameServer</string>
+<bool name="Disabled">false</bool>
+<ProtectedString name="Source"><![CDATA[-- KICK GAME - GameServer
+-- Builds the lobby and worlds by code, then runs training, kicking,
+-- pets, balls, rebirth and saving.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local DataStoreService = game:GetService("DataStoreService")
+local Debris = game:GetService("Debris")
+
+local Notify = Instance.new("RemoteEvent")
+Notify.Name = "Notify"
+Notify.Parent = ReplicatedStorage
+
+local store = DataStoreService:GetDataStore("KickGameData_v1")
+
+----------------------------------------------------------------
+-- CONFIG (change numbers here to balance the game)
+----------------------------------------------------------------
+
+local WORLDS = {
+	{
+		name = "Grass Pitch",
+		origin = Vector3.new(400, 0, 0),
+		length = 800,
+		rebirths = 0,
+		floorColor = Color3.fromRGB(90, 200, 90),
+		colorA = Color3.fromRGB(60, 170, 60),
+		colorB = Color3.fromRGB(85, 200, 85),
+		-- {from distance, to distance, wins}
+		zones = { {0, 20, 1}, {20, 50, 2}, {50, 100, 5}, {100, 200, 12}, {200, 400, 30}, {400, 700, 80} },
+	},
+	{
+		name = "Stadium",
+		origin = Vector3.new(-400, 0, 0),
+		length = 2500,
+		rebirths = 1,
+		floorColor = Color3.fromRGB(70, 130, 200),
+		colorA = Color3.fromRGB(40, 140, 70),
+		colorB = Color3.fromRGB(60, 170, 90),
+		zones = { {0, 100, 10}, {100, 300, 25}, {300, 600, 60}, {600, 1000, 150}, {1000, 1600, 400}, {1600, 2400, 1000} },
+	},
+}
+
+local BALLS = {
+	{ name = "Classic", cost = 0, mult = 1.0, color = Color3.fromRGB(255, 255, 255) },
+	{ name = "Blue Ball", cost = 300, mult = 1.15, color = Color3.fromRGB(70, 130, 255) },
+	{ name = "Gold Ball", cost = 2000, mult = 1.3, color = Color3.fromRGB(255, 200, 40) },
+	{ name = "Fire Ball", cost = 15000, mult = 1.5, color = Color3.fromRGB(255, 90, 30) },
+	{ name = "Galaxy Ball", cost = 100000, mult = 2.0, color = Color3.fromRGB(150, 70, 255) },
+}
+
+local EGGS = {
+	{
+		name = "Basic Egg",
+		cost = 100,
+		color = Color3.fromRGB(240, 230, 200),
+		pets = {
+			{ name = "Puppy", mult = 1.1, weight = 60, color = Color3.fromRGB(205, 170, 120) },
+			{ name = "Kitty", mult = 1.25, weight = 30, color = Color3.fromRGB(255, 160, 80) },
+			{ name = "Bunny", mult = 1.5, weight = 9, color = Color3.fromRGB(255, 180, 220) },
+			{ name = "Baby Dragon", mult = 2.0, weight = 1, color = Color3.fromRGB(80, 220, 120) },
+		},
+	},
+	{
+		name = "Rare Egg",
+		cost = 5000,
+		color = Color3.fromRGB(120, 200, 255),
+		pets = {
+			{ name = "Fox", mult = 2.0, weight = 55, color = Color3.fromRGB(255, 120, 40) },
+			{ name = "Panda", mult = 2.5, weight = 30, color = Color3.fromRGB(230, 230, 230) },
+			{ name = "Lion", mult = 3.5, weight = 13, color = Color3.fromRGB(240, 190, 60) },
+			{ name = "Phoenix", mult = 6.0, weight = 2, color = Color3.fromRGB(255, 70, 40) },
+		},
+	},
+}
+
+local REBIRTH_BASE_COST = 1000 -- cost = this x (rebirths + 1)
+local REBIRTH_BONUS = 0.5 -- each rebirth adds +0.5 to the multiplier
+
+local PET_BY_NAME = {}
+for _, egg in ipairs(EGGS) do
+	for _, pet in ipairs(egg.pets) do
+		PET_BY_NAME[pet.name] = pet
+	end
+end
+
+local BALL_BY_NAME = {}
+for _, ball in ipairs(BALLS) do
+	BALL_BY_NAME[ball.name] = ball
+end
+
+----------------------------------------------------------------
+-- HELPERS
+----------------------------------------------------------------
+
+local function makePart(props)
+	local part = Instance.new("Part")
+	part.Anchored = true
+	part.TopSurface = Enum.SurfaceType.Smooth
+	part.BottomSurface = Enum.SurfaceType.Smooth
+	local parent = props.Parent
+	props.Parent = nil
+	for key, value in pairs(props) do
+		part[key] = value
+	end
+	part.Parent = parent or workspace
+	return part
+end
+
+local function addLabel(part, text, offsetY, color)
+	local gui = Instance.new("BillboardGui")
+	gui.Size = UDim2.new(0, 240, 0, 56)
+	gui.StudsOffset = Vector3.new(0, offsetY or 5, 0)
+	gui.AlwaysOnTop = true
+	gui.MaxDistance = 180
+	gui.Adornee = part
+	gui.Parent = part
+
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.new(1, 0, 1, 0)
+	label.BackgroundTransparency = 1
+	label.Text = text
+	label.TextScaled = true
+	label.Font = Enum.Font.GothamBlack
+	label.TextColor3 = color or Color3.new(1, 1, 1)
+	label.TextStrokeTransparency = 0
+	label.Parent = gui
+	return label
+end
+
+local function addPrompt(part, action, object, callback)
+	local prompt = Instance.new("ProximityPrompt")
+	prompt.ActionText = action
+	prompt.ObjectText = object
+	prompt.HoldDuration = 0
+	prompt.MaxActivationDistance = 16
+	prompt.RequiresLineOfSight = false
+	prompt.Parent = part
+	prompt.Triggered:Connect(callback)
+	return prompt
+end
+
+local function notify(player, text)
+	Notify:FireClient(player, text)
+end
+
+local function round(n)
+	return math.floor(n + 0.5)
+end
+
+local function splitList(text)
+	local list = {}
+	for item in string.gmatch(text, "[^,]+") do
+		table.insert(list, item)
+	end
+	return list
+end
+
+local function hasItem(text, name)
+	for _, item in ipairs(splitList(text)) do
+		if item == name then
+			return true
+		end
+	end
+	return false
+end
+
+local function teleport(player, position)
+	local char = player.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if root then
+		root.CFrame = CFrame.lookAt(position, position + Vector3.new(0, 0, 1))
+	end
+end
+
+----------------------------------------------------------------
+-- PLAYER DATA
+----------------------------------------------------------------
+
+local function addValue(parent, className, name, value)
+	local v = Instance.new(className)
+	v.Name = name
+	v.Value = value
+	v.Parent = parent
+	return v
+end
+
+local function attachPet(player)
+	local char = player.Character
+	local data = player:FindFirstChild("Data")
+	if not char or not data then
+		return
+	end
+	local root = char:FindFirstChild("HumanoidRootPart")
+	if not root then
+		return
+	end
+
+	local old = char:FindFirstChild("PetModel")
+	if old then
+		old:Destroy()
+	end
+
+	local pet = PET_BY_NAME[data.BestPet.Value]
+	if not pet then
+		return
+	end
+
+	local p = Instance.new("Part")
+	p.Name = "PetModel"
+	p.Shape = Enum.PartType.Ball
+	p.Size = Vector3.new(2, 2, 2)
+	p.Color = pet.color
+	p.Material = Enum.Material.Neon
+	p.CanCollide = false
+	p.Massless = true
+	p.CFrame = root.CFrame * CFrame.new(3, 1, 2)
+
+	local weld = Instance.new("WeldConstraint")
+	weld.Part0 = root
+	weld.Part1 = p
+	weld.Parent = p
+
+	p.Parent = char
+	addLabel(p, pet.name, 2, Color3.new(1, 1, 1))
+end
+
+local function refresh(player)
+	local data = player:FindFirstChild("Data")
+	local stats = player:FindFirstChild("leaderstats")
+	if not data or not stats then
+		return
+	end
+
+	local bestName = "None"
+	local bestMult = 1
+	for _, petName in ipairs(splitList(data.Pets.Value)) do
+		local pet = PET_BY_NAME[petName]
+		if pet and pet.mult > bestMult then
+			bestName = pet.name
+			bestMult = pet.mult
+		end
+	end
+
+	data.BestPet.Value = bestName
+	data.Multiplier.Value = (1 + stats.Rebirths.Value * REBIRTH_BONUS) * bestMult
+	attachPet(player)
+end
+
+local function savePlayer(player)
+	if not player:GetAttribute("Loaded") then
+		return
+	end
+	local stats = player:FindFirstChild("leaderstats")
+	local data = player:FindFirstChild("Data")
+	if not stats or not data then
+		return
+	end
+	local payload = {
+		Skill = stats.Skill.Value,
+		Wins = stats.Wins.Value,
+		Rebirths = stats.Rebirths.Value,
+		Pets = data.Pets.Value,
+		Balls = data.Balls.Value,
+		Ball = data.Ball.Value,
+	}
+	pcall(function()
+		store:SetAsync("p_" .. player.UserId, payload)
+	end)
+end
+
+local function onPlayerAdded(player)
+	local stats = Instance.new("Folder")
+	stats.Name = "leaderstats"
+	stats.Parent = player
+	local skill = addValue(stats, "NumberValue", "Skill", 1)
+	local wins = addValue(stats, "NumberValue", "Wins", 0)
+	local rebirths = addValue(stats, "NumberValue", "Rebirths", 0)
+
+	local data = Instance.new("Folder")
+	data.Name = "Data"
+	data.Parent = player
+	local pets = addValue(data, "StringValue", "Pets", "")
+	local balls = addValue(data, "StringValue", "Balls", "Classic")
+	local ball = addValue(data, "StringValue", "Ball", "Classic")
+	addValue(data, "StringValue", "BestPet", "None")
+	addValue(data, "NumberValue", "Multiplier", 1)
+
+	local ok, saved = pcall(function()
+		return store:GetAsync("p_" .. player.UserId)
+	end)
+	if ok and type(saved) == "table" then
+		skill.Value = saved.Skill or 1
+		wins.Value = saved.Wins or 0
+		rebirths.Value = saved.Rebirths or 0
+		pets.Value = saved.Pets or ""
+		balls.Value = saved.Balls or "Classic"
+		ball.Value = saved.Ball or "Classic"
+	end
+	player:SetAttribute("Loaded", ok)
+
+	refresh(player)
+	player.CharacterAdded:Connect(function()
+		task.wait(1)
+		attachPet(player)
+	end)
+end
+
+local function multiplier(player)
+	return player.Data.Multiplier.Value
+end
+
+----------------------------------------------------------------
+-- ACTIONS
+----------------------------------------------------------------
+
+local function train(player)
+	local stats = player:FindFirstChild("leaderstats")
+	if not stats then
+		return
+	end
+	local gain = math.max(1, round(multiplier(player)))
+	stats.Skill.Value = stats.Skill.Value + gain
+end
+
+local kickCooldown = {}
+
+local function kick(player, world, kickSpot)
+	local stats = player:FindFirstChild("leaderstats")
+	local data = player:FindFirstChild("Data")
+	if not stats or not data then
+		return
+	end
+	if kickCooldown[player] and os.clock() - kickCooldown[player] < 2.5 then
+		return
+	end
+	kickCooldown[player] = os.clock()
+
+	local ballInfo = BALL_BY_NAME[data.Ball.Value] or BALL_BY_NAME["Classic"]
+	local maxPower = math.sqrt((world.length - 30) * 196.2)
+	local power = math.min((70 + stats.Skill.Value * 1.2) * ballInfo.mult, maxPower)
+
+	local ball = Instance.new("Part")
+	ball.Name = "KickBall"
+	ball.Shape = Enum.PartType.Ball
+	ball.Size = Vector3.new(4, 4, 4)
+	ball.Color = ballInfo.color
+	ball.Material = Enum.Material.SmoothPlastic
+	ball.Position = kickSpot.Position + Vector3.new(0, 4, 8)
+	ball.CanTouch = false
+	ball.Parent = workspace
+	ball:SetNetworkOwner(nil)
+
+	ball.AssemblyLinearVelocity = Vector3.new(0, power * 0.5, power)
+	Debris:AddItem(ball, 20)
+
+	-- wait until the ball lands (or 12 seconds)
+	local startTime = os.clock()
+	task.wait(0.4)
+	while ball.Parent and ball.Position.Y > 3.8 and os.clock() - startTime < 12 do
+		task.wait(0.05)
+	end
+	if not ball.Parent then
+		return
+	end
+	ball.Anchored = true
+	Debris:AddItem(ball, 3)
+
+	local distance = math.max(0, ball.Position.Z - kickSpot.Position.Z)
+	local baseWins = 0
+	for _, zone in ipairs(world.zones) do
+		if distance >= zone[1] then
+			baseWins = zone[3]
+		end
+	end
+
+	local reward = round(baseWins * multiplier(player))
+	if player.Parent then
+		stats.Wins.Value = stats.Wins.Value + reward
+		notify(player, string.format("Kick: %d studs!  +%d Wins", round(distance), reward))
+	end
+end
+
+local function hatch(player, egg)
+	local stats = player:FindFirstChild("leaderstats")
+	local data = player:FindFirstChild("Data")
+	if not stats or not data then
+		return
+	end
+	if stats.Wins.Value < egg.cost then
+		notify(player, string.format("You need %d Wins for the %s", egg.cost, egg.name))
+		return
+	end
+	if #splitList(data.Pets.Value) >= 100 then
+		notify(player, "Your pet bag is full (100 pets)")
+		return
+	end
+
+	stats.Wins.Value = stats.Wins.Value - egg.cost
+
+	local total = 0
+	for _, pet in ipairs(egg.pets) do
+		total = total + pet.weight
+	end
+	local roll = math.random() * total
+	local picked = egg.pets[#egg.pets]
+	local acc = 0
+	for _, pet in ipairs(egg.pets) do
+		acc = acc + pet.weight
+		if roll <= acc then
+			picked = pet
+			break
+		end
+	end
+
+	if data.Pets.Value == "" then
+		data.Pets.Value = picked.name
+	else
+		data.Pets.Value = data.Pets.Value .. "," .. picked.name
+	end
+	refresh(player)
+	notify(player, string.format("You hatched a %s!  (x%.2f)", picked.name, picked.mult))
+end
+
+local function buyBall(player, ball)
+	local stats = player:FindFirstChild("leaderstats")
+	local data = player:FindFirstChild("Data")
+	if not stats or not data then
+		return
+	end
+	if hasItem(data.Balls.Value, ball.name) then
+		data.Ball.Value = ball.name
+		notify(player, "Equipped " .. ball.name)
+		return
+	end
+	if stats.Wins.Value < ball.cost then
+		notify(player, string.format("You need %d Wins for the %s", ball.cost, ball.name))
+		return
+	end
+	stats.Wins.Value = stats.Wins.Value - ball.cost
+	data.Balls.Value = data.Balls.Value .. "," .. ball.name
+	data.Ball.Value = ball.name
+	notify(player, "Bought and equipped " .. ball.name)
+end
+
+local function rebirth(player)
+	local stats = player:FindFirstChild("leaderstats")
+	if not stats then
+		return
+	end
+	local cost = REBIRTH_BASE_COST * (stats.Rebirths.Value + 1)
+	if stats.Wins.Value < cost then
+		notify(player, string.format("Rebirth costs %d Wins", cost))
+		return
+	end
+	stats.Wins.Value = 0
+	stats.Skill.Value = 1
+	stats.Rebirths.Value = stats.Rebirths.Value + 1
+	refresh(player)
+	notify(player, string.format("REBIRTH! You now have %d rebirths", stats.Rebirths.Value))
+end
+
+----------------------------------------------------------------
+-- BUILD THE LOBBY
+----------------------------------------------------------------
+
+local lobby = Instance.new("Folder")
+lobby.Name = "Lobby"
+lobby.Parent = workspace
+
+makePart({
+	Name = "LobbyFloor",
+	Size = Vector3.new(200, 2, 200),
+	Position = Vector3.new(0, 0, 0),
+	Color = Color3.fromRGB(120, 125, 140),
+	Material = Enum.Material.Concrete,
+	Parent = lobby,
+})
+
+local spawnPad = Instance.new("SpawnLocation")
+spawnPad.Name = "LobbySpawn"
+spawnPad.Anchored = true
+spawnPad.Size = Vector3.new(14, 1, 14)
+spawnPad.Position = Vector3.new(0, 1.5, 0)
+spawnPad.Color = Color3.fromRGB(255, 200, 40)
+spawnPad.Neutral = true
+spawnPad.Duration = 0
+spawnPad.Parent = lobby
+addLabel(spawnPad, "KICK GAME", 7, Color3.fromRGB(255, 230, 80))
+
+-- eggs
+for i, egg in ipairs(EGGS) do
+	local station = makePart({
+		Name = "Egg" .. i,
+		Shape = Enum.PartType.Ball,
+		Size = Vector3.new(9, 9, 9),
+		Position = Vector3.new(-70 + (i - 1) * 35, 6, 40),
+		Color = egg.color,
+		Material = Enum.Material.Neon,
+		Parent = lobby,
+	})
+	addLabel(station, egg.name .. " - " .. egg.cost .. " Wins", 8, Color3.fromRGB(255, 255, 255))
+	addPrompt(station, "Hatch", egg.name, function(player)
+		hatch(player, egg)
+	end)
+end
+
+-- balls shop
+for i, ball in ipairs(BALLS) do
+	local station = makePart({
+		Name = "BallStand" .. i,
+		Shape = Enum.PartType.Ball,
+		Size = Vector3.new(6, 6, 6),
+		Position = Vector3.new(-72 + (i - 1) * 36, 5, 75),
+		Color = ball.color,
+		Material = Enum.Material.SmoothPlastic,
+		Parent = lobby,
+	})
+	addLabel(station, string.format("%s  x%.2f  (%d Wins)", ball.name, ball.mult, ball.cost), 6, Color3.fromRGB(255, 255, 255))
+	addPrompt(station, "Buy / Equip", ball.name, function(player)
+		buyBall(player, ball)
+	end)
+end
+
+-- rebirth
+local rebirthStation = makePart({
+	Name = "RebirthStation",
+	Size = Vector3.new(10, 10, 10),
+	Position = Vector3.new(70, 6, 40),
+	Color = Color3.fromRGB(255, 80, 180),
+	Material = Enum.Material.Neon,
+	Parent = lobby,
+})
+addLabel(rebirthStation, "REBIRTH (1000 Wins x next rebirth)", 9, Color3.fromRGB(255, 180, 230))
+addPrompt(rebirthStation, "Rebirth", "Reset for a bigger multiplier", rebirth)
+
+----------------------------------------------------------------
+-- BUILD THE WORLDS
+----------------------------------------------------------------
+
+local function buildWorld(index, world)
+	local o = world.origin
+	local folder = Instance.new("Folder")
+	folder.Name = "World" .. index
+	folder.Parent = workspace
+
+	-- training area
+	makePart({
+		Name = "TrainFloor",
+		Size = Vector3.new(90, 2, 90),
+		Position = o,
+		Color = world.floorColor,
+		Material = Enum.Material.Grass,
+		Parent = folder,
+	})
+
+	local pad = makePart({
+		Name = "TrainPad",
+		Size = Vector3.new(14, 1, 14),
+		Position = o + Vector3.new(0, 1.5, 0),
+		Color = Color3.fromRGB(255, 170, 0),
+		Material = Enum.Material.Neon,
+		Parent = folder,
+	})
+	addLabel(pad, "TRAIN (tap fast!)", 6, Color3.fromRGB(255, 220, 100))
+	addPrompt(pad, "Train", "Gain Skill", train)
+
+	-- back to lobby
+	local back = makePart({
+		Name = "BackToLobby",
+		Size = Vector3.new(10, 8, 2),
+		Position = o + Vector3.new(-35, 5, -35),
+		Color = Color3.fromRGB(200, 200, 220),
+		Material = Enum.Material.Neon,
+		Parent = folder,
+	})
+	addLabel(back, "BACK TO LOBBY", 6, Color3.new(1, 1, 1))
+	addPrompt(back, "Go", "Lobby", function(player)
+		teleport(player, Vector3.new(0, 5, 20))
+	end)
+
+	-- pitch
+	local pitchStartZ = o.Z + 45
+	makePart({
+		Name = "Pitch",
+		Size = Vector3.new(70, 2, world.length),
+		Position = Vector3.new(o.X, 0, pitchStartZ + world.length / 2),
+		Color = world.colorA,
+		Material = Enum.Material.Grass,
+		Parent = folder,
+	})
+
+	local kickSpot = makePart({
+		Name = "KickSpot",
+		Size = Vector3.new(12, 1, 12),
+		Position = Vector3.new(o.X, 1.5, o.Z + 60),
+		Color = Color3.fromRGB(255, 255, 80),
+		Material = Enum.Material.Neon,
+		Parent = folder,
+	})
+	addLabel(kickSpot, "KICK!", 6, Color3.fromRGB(255, 255, 120))
+	addPrompt(kickSpot, "Kick", "Soccer ball", function(player)
+		kick(player, world, kickSpot)
+	end)
+
+	-- zone stripes
+	for i, zone in ipairs(world.zones) do
+		local from = zone[1]
+		local to = zone[2]
+		local stripe = makePart({
+			Name = "Zone" .. i,
+			Size = Vector3.new(70, 0.2, to - from),
+			Position = Vector3.new(o.X, 1.1, kickSpot.Position.Z + (from + to) / 2),
+			Color = (i % 2 == 0) and world.colorB or world.colorA,
+			Material = Enum.Material.Grass,
+			Parent = folder,
+		})
+		local sign = makePart({
+			Name = "ZoneSign" .. i,
+			Size = Vector3.new(2, 2, 2),
+			Position = Vector3.new(o.X - 30, 4, kickSpot.Position.Z + from + 4),
+			Transparency = 1,
+			CanCollide = false,
+			Parent = folder,
+		})
+		addLabel(sign, string.format("%d - %d studs: +%d Wins", from, to, zone[3]), 2, Color3.fromRGB(255, 255, 255))
+	end
+
+	-- goal at the end of the pitch
+	local goalZ = pitchStartZ + world.length - 5
+	local goalColor = Color3.fromRGB(255, 255, 255)
+	makePart({ Name = "GoalPostL", Size = Vector3.new(2, 20, 2), Position = Vector3.new(o.X - 20, 11, goalZ), Color = goalColor, Parent = folder })
+	makePart({ Name = "GoalPostR", Size = Vector3.new(2, 20, 2), Position = Vector3.new(o.X + 20, 11, goalZ), Color = goalColor, Parent = folder })
+	makePart({ Name = "GoalBar", Size = Vector3.new(42, 2, 2), Position = Vector3.new(o.X, 21, goalZ), Color = goalColor, Parent = folder })
+
+	-- portal in the lobby
+	local portal = makePart({
+		Name = "Portal" .. index,
+		Size = Vector3.new(12, 14, 3),
+		Position = Vector3.new(-40 + (index - 1) * 80, 8, -70),
+		Color = world.colorB,
+		Material = Enum.Material.Neon,
+		Parent = lobby,
+	})
+	local text = world.name
+	if world.rebirths > 0 then
+		text = text .. " (needs " .. world.rebirths .. " rebirth)"
+	end
+	addLabel(portal, text, 10, Color3.fromRGB(255, 255, 255))
+	addPrompt(portal, "Enter", world.name, function(player)
+		local stats = player:FindFirstChild("leaderstats")
+		if not stats then
+			return
+		end
+		if stats.Rebirths.Value < world.rebirths then
+			notify(player, string.format("%s needs %d rebirth(s)", world.name, world.rebirths))
+			return
+		end
+		teleport(player, o + Vector3.new(0, 5, -20))
+	end)
+end
+
+for index, world in ipairs(WORLDS) do
+	buildWorld(index, world)
+end
+
+----------------------------------------------------------------
+-- PLAYERS AND SAVING
+----------------------------------------------------------------
+
+Players.PlayerAdded:Connect(onPlayerAdded)
+for _, player in ipairs(Players:GetPlayers()) do
+	task.spawn(onPlayerAdded, player)
+end
+
+Players.PlayerRemoving:Connect(function(player)
+	savePlayer(player)
+	kickCooldown[player] = nil
+end)
+
+game:BindToClose(function()
+	for _, player in ipairs(Players:GetPlayers()) do
+		savePlayer(player)
+	end
+end)
+
+task.spawn(function()
+	while true do
+		task.wait(60)
+		for _, player in ipairs(Players:GetPlayers()) do
+			savePlayer(player)
+		end
+	end
+end)
+]]></ProtectedString>
+</Properties>
+</Item>
+</Item>
+<Item class="StarterPlayer" referent="RBX4">
+<Properties>
+<string name="Name">StarterPlayer</string>
+</Properties>
+<Item class="StarterPlayerScripts" referent="RBX5">
+<Properties>
+<string name="Name">StarterPlayerScripts</string>
+</Properties>
+<Item class="LocalScript" referent="RBX6">
+<Properties>
+<string name="Name">KickHud</string>
+<bool name="Disabled">false</bool>
+<ProtectedString name="Source"><![CDATA[-- KICK GAME - KickHud (LocalScript)
+-- Shows your stats on the left and pop-up messages at the top.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+
+local player = Players.LocalPlayer
+local Notify = ReplicatedStorage:WaitForChild("Notify")
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "KickHud"
+gui.ResetOnSpawn = false
+gui.Parent = player:WaitForChild("PlayerGui")
+
+local function formatNumber(n)
+	n = math.floor(n)
+	if n >= 1e12 then
+		return string.format("%.1fT", n / 1e12)
+	elseif n >= 1e9 then
+		return string.format("%.1fB", n / 1e9)
+	elseif n >= 1e6 then
+		return string.format("%.1fM", n / 1e6)
+	elseif n >= 1e3 then
+		return string.format("%.1fK", n / 1e3)
+	end
+	return tostring(n)
+end
+
+-- stats panel
+local panel = Instance.new("TextLabel")
+panel.Size = UDim2.new(0, 200, 0, 130)
+panel.Position = UDim2.new(0, 10, 0.35, 0)
+panel.BackgroundColor3 = Color3.fromRGB(20, 20, 30)
+panel.BackgroundTransparency = 0.3
+panel.TextColor3 = Color3.new(1, 1, 1)
+panel.Font = Enum.Font.GothamBold
+panel.TextSize = 16
+panel.TextXAlignment = Enum.TextXAlignment.Left
+panel.TextYAlignment = Enum.TextYAlignment.Top
+panel.Text = "Loading..."
+panel.Parent = gui
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 12)
+corner.Parent = panel
+
+local padding = Instance.new("UIPadding")
+padding.PaddingLeft = UDim.new(0, 10)
+padding.PaddingTop = UDim.new(0, 8)
+padding.Parent = panel
+
+task.spawn(function()
+	while true do
+		local stats = player:FindFirstChild("leaderstats")
+		local data = player:FindFirstChild("Data")
+		if stats and data then
+			panel.Text = "Skill: " .. formatNumber(stats.Skill.Value)
+				.. "\nWins: " .. formatNumber(stats.Wins.Value)
+				.. "\nRebirths: " .. formatNumber(stats.Rebirths.Value)
+				.. "\nPet: " .. data.BestPet.Value
+				.. "\nBall: " .. data.Ball.Value
+				.. "\nMultiplier: x" .. string.format("%.2f", data.Multiplier.Value)
+		end
+		task.wait(0.25)
+	end
+end)
+
+-- pop-up messages
+local function showMessage(text)
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.new(0, 420, 0, 50)
+	label.Position = UDim2.new(0.5, -210, 0, 70)
+	label.BackgroundColor3 = Color3.fromRGB(255, 200, 40)
+	label.TextColor3 = Color3.fromRGB(30, 30, 30)
+	label.Font = Enum.Font.GothamBlack
+	label.TextScaled = true
+	label.Text = text
+	label.Parent = gui
+
+	local labelCorner = Instance.new("UICorner")
+	labelCorner.CornerRadius = UDim.new(0, 12)
+	labelCorner.Parent = label
+
+	task.delay(2.5, function()
+		local tween = TweenService:Create(label, TweenInfo.new(0.5), {
+			BackgroundTransparency = 1,
+			TextTransparency = 1,
+		})
+		tween:Play()
+		tween.Completed:Wait()
+		label:Destroy()
+	end)
+end
+
+Notify.OnClientEvent:Connect(showMessage)
+]]></ProtectedString>
+</Properties>
+</Item>
+</Item>
+</Item>
+</roblox>
